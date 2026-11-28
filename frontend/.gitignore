@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+backend/data/
+backend/sample_invoices/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.db
+*.db-shm
+*.db-wal
