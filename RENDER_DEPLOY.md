@@ -1,87 +1,40 @@
-# Deploy VeriFlow AP to Render
+# Deploy VeriFlow AP as one Render service
 
-This project deploys as two Render services: a Python API web service and a React static site. The API stores its SQLite database, uploads, rendered page images, and policy file in `VERIFLOW_DATA_DIR`.
+The Render Blueprint creates one Docker web service. Docker builds the React/Vite frontend and serves it from the FastAPI application, so the UI and API share one Render URL and no frontend CORS configuration is needed.
 
-## Before deploying
+## Deploy
 
-1. Create a GitHub repository and push this project to it. Render deploys from a connected Git repository; this workspace currently has no Git remote.
-2. Keep `backend/data/`, `backend/sample_invoices/`, `frontend/node_modules/`, and `frontend/dist/` out of Git (the included `.gitignore` does this). Do not put API keys or secrets in source code.
-3. In Render, connect the repository through **New > Web Service** and **New > Static Site**.
+1. Push the project to a GitHub repository. Keep `backend/sample_invoices/`; the app uses those files to build its demo scenarios. Do not commit `backend/data/`, uploads, renders, `.env` files, or credentials.
+2. In Render, choose **New > Blueprint**, connect the repository, and apply the `render.yaml` configuration.
+3. Wait for the `veriflow-ap` web service to become **Live**.
+4. Open `https://YOUR-SERVICE.onrender.com`. Check `https://YOUR-SERVICE.onrender.com/api/health` for the API health response and `/docs` for the API reference.
 
-## 1. Deploy the backend API
+The Blueprint uses the root `Dockerfile`. Its first build stage runs `npm ci` and `npm run build`; the final image contains the built frontend, FastAPI backend, and Linux Tesseract OCR. FastAPI serves the frontend and API from the same origin.
 
-Create a **Web Service** for the repository with:
+## Data storage
 
-| Setting | Value |
-|---|---|
-| Root Directory | Leave blank (repository root) |
-| Runtime | Python |
-| Build Command | `pip install -r requirements.txt` |
-| Start Command | `uvicorn backend.main:app --host 0.0.0.0 --port $PORT` |
-| Health Check Path | `/api/health` |
+SQLite, uploaded invoices, rendered page images, and policy settings are written under `VERIFLOW_DATA_DIR` (`/var/data` in the Blueprint). A free Render service has ephemeral storage, so this demo data can be lost when the service is replaced or redeployed. For persistent demo data, attach a persistent disk at `/var/data`; Render disks require a paid service. This SQLite setup is for a single service instance, not a horizontally scaled deployment.
 
-Set these environment variables in the service's **Environment** settings:
+The application has no authentication and is intended for a demo. Do not upload real invoices or other sensitive documents.
 
-| Key | Value |
-|---|---|
-| `VERIFLOW_DATA_DIR` | `/var/data` |
-| `FRONTEND_ORIGINS` | Set this after creating the frontend, to its full HTTPS origin, e.g. `https://veriflow-ap-ui.onrender.com` |
+## Smoke test
 
-### Persisting SQLite data
+1. Open the service URL and confirm the dashboard loads with the seeded historical `INV-889`.
+2. Run **Clean Digital Invoice (Exact Match)** and check for **APPROVE**.
+3. Open **Purchase orders** and confirm the ledger is populated.
+4. Reset demo data, then run **Split Shipment #1** followed by **Split Shipment #2** without resetting between them. Expect **APPROVE**, then **REJECT**.
+5. Reset again and run the duplicate and fuzzy-PO scenarios. Expect **REJECT** for the duplicate and **FLAG FOR REVIEW** for the fuzzy suggestion.
+6. Upload a scanned image or PDF to verify Tesseract OCR works in the Linux deployment.
 
-Attach a Render **persistent disk** to the backend service:
+The first request to a free service may take longer after it has been idle. Wait for `/api/health` to respond before recording the demo.
 
-- Mount path: `/var/data`
-- Size: 1 GB is sufficient for this demo
+## Run the production container locally
 
-The app writes the SQLite database and working files under the configured data directory. On startup it only seeds the database when it is empty; it no longer wipes existing ledger data on each restart. The UI's **Reset demo data** button intentionally re-seeds it.
+From the repository root:
 
-Render persistent disks are available for paid web services; Render services without a disk use an ephemeral filesystem. If you choose a free service without a disk, data can disappear after a restart or redeploy. SQLite is intended for this single-instance demo; don't scale the API to multiple instances.
-
-Deploy the backend and wait for it to become **Live**. Open:
-
-```text
-https://YOUR-API-SERVICE.onrender.com/api/health
+```powershell
+docker build -t veriflow-ap .
+docker run --rm -p 10000:10000 -e PORT=10000 -e VERIFLOW_DATA_DIR=/tmp/veriflow-data veriflow-ap
 ```
 
-Expect JSON with `"status":"ok"`. Keep this API URL for the frontend setup.
-
-## 2. Deploy the frontend
-
-Create a **Static Site** using the same GitHub repository:
-
-| Setting | Value |
-|---|---|
-| Root Directory | `frontend` |
-| Build Command | `npm ci && npm run build` |
-| Publish Directory | `dist` |
-
-Add this environment variable to the static site:
-
-| Key | Value |
-|---|---|
-| `VITE_API_BASE_URL` | Full backend URL, e.g. `https://YOUR-API-SERVICE.onrender.com` (no trailing slash) |
-
-`VITE_API_BASE_URL` is used at build time. Save the setting and trigger a new deploy after adding or changing it.
-
-When the static site is live, copy its full HTTPS origin and set it as `FRONTEND_ORIGINS` on the backend, without a trailing slash. Save and redeploy the backend so its CORS policy allows the UI origin.
-
-## 3. Smoke-test the live app
-
-1. Open the frontend's `onrender.com` URL.
-2. Confirm the dashboard loads and the initial seeded `INV-889` record appears.
-3. Run **Clean Digital Invoice (Exact Match)**. Expect **APPROVE**.
-4. Click **Purchase orders** and confirm the ledger is populated.
-5. Click **Reset demo data**, then run **Split Shipment #1** followed by **Split Shipment #2** without resetting between those two runs. Expect **APPROVE** then **REJECT**.
-6. Reset again and run the duplicate and fuzzy-PO scenarios. Expect **REJECT** for the duplicate and **FLAG FOR REVIEW** for the fuzzy match.
-7. Check `https://YOUR-API-SERVICE.onrender.com/docs` if you need to inspect or test API endpoints.
-
-The first request to a free web service can take longer if the service has been idle. Wait for the API health check to respond before testing the UI.
-
-## OCR note for Render
-
-Render runs the API on Linux, while the current local OCR fallback invokes Windows PowerShell. Use the built-in scenario menu for the bundled scanned-invoice demos; those prepared scenarios remain repeatable. Clean, text-based PDFs can be uploaded directly. General scanned PDFs uploaded by a user do not yet have a Linux OCR engine configured, so do not present arbitrary scanned uploads as supported on the deployed version.
-
-## Updating the deployment
-
-Push changes to the connected branch in GitHub. Render will rebuild the static site and redeploy the API based on each service's auto-deploy setting. If you change a Render environment variable, redeploy the relevant service; frontend variables such as `VITE_API_BASE_URL` require a frontend rebuild.
+Open `http://localhost:10000`.

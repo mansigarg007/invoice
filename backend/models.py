@@ -57,6 +57,7 @@ class PoCandidate(BaseModel):
     match_type: Literal["EXACT", "FUZZY_SEMANTIC", "VENDOR_ONLY"]
     confidence: float
     breakdown: dict[str, float] = Field(default_factory=dict)
+    score_calculation: str = ""
     line_items: list[dict[str, Any]] = Field(default_factory=list)
 
 

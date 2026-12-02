@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import random
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +57,15 @@ DEMO_SCENARIOS: list[dict[str, Any]] = [
         "category": "Fraud & Duplicate",
     },
     {
+        "id": "ec2b_exact_duplicate",
+        "badge": "Edge Case 2B",
+        "title": "Exact Duplicate Resubmission (INV-889)",
+        "subtitle": "Vanguard Freight · Same invoice number, amount, and line items as historical INV-889",
+        "filename": "03a_vanguard_original_digital.pdf",
+        "expected_decision": "REJECT",
+        "category": "Fraud & Duplicate",
+    },
+    {
         "id": "ec3a_tolerance_ok",
         "badge": "Edge Case 3A",
         "title": "Minor Variance Within 2% Tolerance",
@@ -82,6 +92,51 @@ DEMO_SCENARIOS: list[dict[str, Any]] = [
         "expected_decision": "FLAG_FOR_REVIEW",
         "category": "Implicit PO Matching",
     },
+    {
+        "id": "ec5_missing_fields",
+        "badge": "Edge Case 5",
+        "title": "Missing Invoice Number, Date & Total",
+        "subtitle": "Apex Cloud Systems · Critical fields absent · No guessing",
+        "filename": "06_missing_critical_fields.pdf",
+        "expected_decision": "FLAG_FOR_REVIEW",
+        "category": "Missing Information",
+    },
+    {
+        "id": "ec6_unapproved_vendor",
+        "badge": "Edge Case 6",
+        "title": "Unknown / Pending Vendor",
+        "subtitle": "BluePeak Analytics · Not active in vendor master · No PO commit",
+        "filename": "08_unapproved_vendor.pdf",
+        "expected_decision": "FLAG_FOR_REVIEW",
+        "category": "Vendor Approval",
+    },
+    {
+        "id": "format_bundled_tax_inclusive",
+        "badge": "Format Demo 1",
+        "title": "Bundled Line Item with Tax Included",
+        "subtitle": "Nimbus Cloud Consulting · One bundled gross line · No separate tax row",
+        "filename": "09_bundled_tax_inclusive.pdf",
+        "expected_decision": "APPROVE",
+        "category": "Invoice Formats",
+    },
+    {
+        "id": "format_implicit_po",
+        "badge": "Format Demo 2",
+        "title": "Invoice without an Explicit PO",
+        "subtitle": "Nimbus Cloud Consulting · Suggested PO from vendor, scope, and amount",
+        "filename": "10_implicit_po.pdf",
+        "expected_decision": "FLAG_FOR_REVIEW",
+        "category": "Invoice Formats",
+    },
+    {
+        "id": "format_scanned_image",
+        "badge": "Format Demo 3",
+        "title": "Scanned Invoice Image (PNG)",
+        "subtitle": "Nimbus Cloud Consulting · Raster image · Windows OCR extraction",
+        "filename": "11_scanned_image.png",
+        "expected_decision": "APPROVE",
+        "category": "Invoice Formats",
+    },
 ]
 
 
@@ -91,15 +146,15 @@ def _draw_invoice_pdf(
     vendor_name: str,
     vendor_address: list[str],
     vendor_tax_id: str,
-    invoice_number: str,
-    invoice_date: str,
+    invoice_number: str | None,
+    invoice_date: str | None,
     due_date: str,
     po_number: str | None,
     line_items: list[tuple[str, float, float, float]],
     subtotal: float,
-    tax_label: str,
-    tax_amount: float,
-    stated_total: float,
+    tax_label: str | None,
+    tax_amount: float | None,
+    stated_total: float | None,
     notes: str,
     accent_hex: str = "#1E3A8A",
 ) -> None:
@@ -135,10 +190,14 @@ def _draw_invoice_pdf(
 
     meta_y = height - 1.15 * inch
     meta_rows = [
-        ("Invoice No:", invoice_number),
-        ("Invoice Date:", invoice_date),
-        ("Due Date:", due_date),
-        ("PO Reference:", po_number if po_number else "N/A"),
+        (label, value)
+        for label, value in [
+            ("Invoice No:", invoice_number),
+            ("Invoice Date:", invoice_date),
+            ("Due Date:", due_date),
+            ("PO Reference:", po_number),
+        ]
+        if value
     ]
     for label, val in meta_rows:
         c.setFillColor(muted)
@@ -199,22 +258,24 @@ def _draw_invoice_pdf(
     c.setFillColor(colors.HexColor("#0F172A"))
     c.drawRightString(7.55 * inch, tot_y, f"${subtotal:,.2f}")
 
-    tot_y -= 20
-    c.setFillColor(slate)
-    c.drawRightString(6.30 * inch, tot_y, tax_label)
-    c.setFillColor(colors.HexColor("#0F172A"))
-    c.drawRightString(7.55 * inch, tot_y, f"${tax_amount:,.2f}")
+    if tax_label is not None and tax_amount is not None:
+        tot_y -= 20
+        c.setFillColor(slate)
+        c.drawRightString(6.30 * inch, tot_y, tax_label)
+        c.setFillColor(colors.HexColor("#0F172A"))
+        c.drawRightString(7.55 * inch, tot_y, f"${tax_amount:,.2f}")
 
     tot_y -= 10
     c.setStrokeColor(accent)
     c.setLineWidth(1.5)
     c.line(4.9 * inch, tot_y, width - 0.75 * inch, tot_y)
 
-    tot_y -= 24
-    c.setFillColor(accent)
-    c.setFont("Helvetica-Bold", 13)
-    c.drawRightString(6.30 * inch, tot_y, "Total Due (USD):")
-    c.drawRightString(7.55 * inch, tot_y, f"${stated_total:,.2f}")
+    if stated_total is not None:
+        tot_y -= 24
+        c.setFillColor(accent)
+        c.setFont("Helvetica-Bold", 13)
+        c.drawRightString(6.30 * inch, tot_y, "Total Due (USD):")
+        c.drawRightString(7.55 * inch, tot_y, f"${stated_total:,.2f}")
 
     # Notes
     note_y = tot_y - 60
@@ -228,7 +289,7 @@ def _draw_invoice_pdf(
     # Footer
     c.setFillColor(muted)
     c.setFont("Helvetica", 8.5)
-    c.drawCentredString(width / 2, 0.55 * inch, "Thank you for your business. Please reference Invoice Number on all ACH/Wire remittances.")
+    c.drawCentredString(width / 2, 0.55 * inch, "Thank you for your business. Please include the invoice reference with ACH/Wire remittances.")
     c.save()
 
 
@@ -253,7 +314,7 @@ def _convert_pdf_to_scanned_pdf(src_pdf: Path, dst_pdf: Path, skew_deg: float, n
 
         # Slight warm paper tint / contrast adjustment
         pil_img = Image.fromarray(noisy)
-        tmp_png = dst_pdf.with_suffix(".tmp.png")
+        tmp_png = dst_pdf.with_name(f"{dst_pdf.stem}_{uuid.uuid4().hex}.tmp.png")
         pil_img.save(str(tmp_png), format="PNG")
 
         new_page = out_doc.new_page(width=page.rect.width, height=page.rect.height)
@@ -265,8 +326,21 @@ def _convert_pdf_to_scanned_pdf(src_pdf: Path, dst_pdf: Path, skew_deg: float, n
     doc.close()
 
 
+def _convert_pdf_to_scanned_image(src_pdf: Path, dst_image: Path, skew_deg: float = 0.25, noise_sigma: float = 1.5) -> None:
+    doc = fitz.open(str(src_pdf))
+    pix = doc[0].get_pixmap(dpi=180, alpha=False)
+    img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n).copy()
+    height, width = img.shape[:2]
+    matrix = cv2.getRotationMatrix2D((width / 2, height / 2), skew_deg, 1.0)
+    rotated = cv2.warpAffine(img, matrix, (width, height), borderMode=cv2.BORDER_CONSTANT, borderValue=(250, 250, 248))
+    noise = np.random.default_rng(42).normal(0, noise_sigma, rotated.shape)
+    scanned = np.clip(rotated.astype(np.float32) + noise, 0, 255).astype(np.uint8)
+    Image.fromarray(scanned).save(str(dst_image), format="PNG")
+    doc.close()
+
+
 def generate_sample_invoices() -> None:
-    """Generates realistic digital and scanned PDFs for the Happy Path and 4 Edge Cases."""
+    """Generates the deterministic digital and scanned invoice scenarios."""
     # 1. Happy Path
     _draw_invoice_pdf(
         SAMPLE_INVOICES_DIR / "01_happy_path_apex_cloud.pdf",
@@ -354,7 +428,7 @@ def generate_sample_invoices() -> None:
     )
 
     # 3B. Vanguard Re-submitted Skewed Scan with OCR-mutated ID INV-BB9-REV
-    vanguard_tmp = SAMPLE_INVOICES_DIR / "_tmp_vanguard_scan_src.pdf"
+    vanguard_tmp = SAMPLE_INVOICES_DIR / f"_tmp_vanguard_scan_src_{uuid.uuid4().hex}.pdf"
     _draw_invoice_pdf(
         vanguard_tmp,
         vendor_name="Vanguard Logistics & Freight",
@@ -426,7 +500,7 @@ def generate_sample_invoices() -> None:
     )
 
     # 5. Nimbus Scanned PDF with Typo PO-2026-89 & Semantic Line-Item Description
-    nimbus_tmp = SAMPLE_INVOICES_DIR / "_tmp_nimbus_scan_src.pdf"
+    nimbus_tmp = SAMPLE_INVOICES_DIR / f"_tmp_nimbus_scan_src_{uuid.uuid4().hex}.pdf"
     _draw_invoice_pdf(
         nimbus_tmp,
         vendor_name="Nimbus Cloud Consulting",
@@ -454,6 +528,119 @@ def generate_sample_invoices() -> None:
     )
     nimbus_tmp.unlink(missing_ok=True)
 
+    # 6. Invoice with no invoice number, invoice date, or stated total.
+    _draw_invoice_pdf(
+        SAMPLE_INVOICES_DIR / "06_missing_critical_fields.pdf",
+        vendor_name="Apex Cloud Systems Inc.",
+        vendor_address=["350 Mission St, Floor 12", "San Francisco, CA 94105"],
+        vendor_tax_id="US-94-3829104",
+        invoice_number=None,
+        invoice_date=None,
+        due_date="",
+        po_number="PO-2026-101",
+        line_items=[
+            ("Enterprise Cloud Platform Seat License (Q4)", 50, 200.00, 10000.00),
+            ("Dedicated Implementation & SSO Onboarding", 1, 2000.00, 2000.00),
+        ],
+        subtotal=12000.00,
+        tax_label="Sales Tax (8.0%):",
+        tax_amount=960.00,
+        stated_total=None,
+        notes="Please contact accounts receivable for a corrected invoice.",
+        accent_hex="#0F4C81",
+    )
+
+    # 8. Registered vendor whose onboarding is still pending.
+    _draw_invoice_pdf(
+        SAMPLE_INVOICES_DIR / "08_unapproved_vendor.pdf",
+        vendor_name="BluePeak Analytics",
+        vendor_address=["515 Market Street, Suite 900", "San Francisco, CA 94105"],
+        vendor_tax_id="US-90-1234567",
+        invoice_number="BPA-2026-1201",
+        invoice_date="2026-12-01",
+        due_date="2026-12-31",
+        po_number=None,
+        line_items=[("Cloud reporting and analytics implementation package", 1, 4200.00, 4200.00)],
+        subtotal=4200.00,
+        tax_label="Sales Tax (8.0%):",
+        tax_amount=336.00,
+        stated_total=4536.00,
+        notes="New supplier onboarding invoice.",
+        accent_hex="#7C3AED",
+    )
+
+    # 9. A bundled invoice uses one gross line; tax is embedded and not shown separately.
+    _draw_invoice_pdf(
+        SAMPLE_INVOICES_DIR / "09_bundled_tax_inclusive.pdf",
+        vendor_name="Nimbus Cloud Consulting",
+        vendor_address=["400 Westlake Ave N", "Seattle, WA 98109"],
+        vendor_tax_id="US-63-4401982",
+        invoice_number="INV-NCC-BND-26",
+        invoice_date="2026-12-01",
+        due_date="2026-12-31",
+        po_number="PO-2026-74",
+        line_items=[("Annual SOC2 Security Penetration Audit bundle (tax included)", 1, 14000.00, 14000.00)],
+        subtotal=14000.00,
+        tax_label=None,
+        tax_amount=None,
+        stated_total=14000.00,
+        notes="Applicable tax is embedded in the gross bundle price and is not itemized separately.",
+        accent_hex="#0F766E",
+    )
+
+    # 10. A missing PO reference can only produce a suggestion, never an automatic match.
+    _draw_invoice_pdf(
+        SAMPLE_INVOICES_DIR / "10_implicit_po.pdf",
+        vendor_name="Nimbus Cloud Consulting",
+        vendor_address=["400 Westlake Ave N", "Seattle, WA 98109"],
+        vendor_tax_id="US-63-4401982",
+        invoice_number="INV-NCC-IMP-126",
+        invoice_date="2026-12-02",
+        due_date="2027-01-01",
+        po_number=None,
+        line_items=[("Annual SOC2 Security Penetration Audit", 1, 6500.00, 6500.00)],
+        subtotal=6500.00,
+        tax_label=None,
+        tax_amount=None,
+        stated_total=6500.00,
+        notes="PO reference omitted. Scope is the annual SOC2 security audit.",
+        accent_hex="#0F766E",
+    )
+
+    # 11. Raster-only upload to exercise the image OCR path.
+    image_source = SAMPLE_INVOICES_DIR / f"_tmp_image_source_{uuid.uuid4().hex}.pdf"
+    try:
+        c = canvas.Canvas(str(image_source), pagesize=LETTER)
+        width, height = LETTER
+        c.setFillColor(colors.HexColor("#0F766E"))
+        c.rect(42, height - 58, width - 84, 5, fill=1, stroke=0)
+        lines = [
+            "Nimbus Cloud Consulting",
+            "INVOICE",
+            "Invoice No: INV-NCC-78123",
+            "Invoice Date: 2026-12-03",
+            "Due Date: 2027-01-02",
+            "PO Reference: PO-2026-74",
+            "Tax ID: US-63-4401982",
+            "Bill To: Zamp Enterprise Operations Inc.",
+            "Description / Qty / Unit Price / Amount",
+            "SOC2 Security Audit Controls Evidence Pack 1 $6,000.00 $6,000.00",
+            "Subtotal: $6,000.00",
+            "Tax is included in the gross line amount and is not stated separately.",
+            "Grand Total: $6,000.00",
+            "Terms: Net 30",
+        ]
+        y = height - 92
+        for index, line in enumerate(lines):
+            c.setFillColor(colors.HexColor("#0F172A"))
+            c.setFont("Helvetica-Bold" if index in (0, 1) else "Helvetica", 14 if index == 0 else 11)
+            c.drawString(48, y, line)
+            y -= 27 if index in (0, 1) else 25
+        c.save()
+        _convert_pdf_to_scanned_image(image_source, SAMPLE_INVOICES_DIR / "11_scanned_image.png")
+    finally:
+        image_source.unlink(missing_ok=True)
+
 
 def reset_and_seed_database(db_path: Path = DB_PATH) -> dict[str, Any]:
     """Wipes operational tables, re-seeds Vendors, POs, and historical INV-889, and regenerates sample PDFs."""
@@ -472,6 +659,7 @@ def reset_and_seed_database(db_path: Path = DB_PATH) -> dict[str, Any]:
             ("VND-103", "Vanguard Logistics & Freight", json.dumps(["Vanguard Logistics", "Vanguard Freight"]), "US-71-5520193", "Net 30", "ACTIVE", "invoices@vanguardfreight.example"),
             ("VND-104", "Meridian Design Studio", json.dumps(["Meridian Design", "Meridian Studio"]), "US-45-9918204", "Net 15", "ACTIVE", "finance@meridiandesign.example"),
             ("VND-105", "Nimbus Cloud Consulting", json.dumps(["Nimbus Consulting", "Nimbus Cloud"]), "US-63-4401982", "Net 30", "ACTIVE", "billing@nimbuscloud.example"),
+            ("VND-106", "BluePeak Analytics", json.dumps(["BluePeak Data"]), "US-90-1234567", "Net 30", "PENDING_APPROVAL", "ap@bluepeakanalytics.example"),
         ]
         conn.executemany(
             "INSERT INTO vendors (vendor_id, name, aliases_json, tax_id, payment_terms, status, email) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -622,4 +810,4 @@ def reset_and_seed_database(db_path: Path = DB_PATH) -> dict[str, Any]:
             ),
         )
 
-    return {"vendors": 5, "purchase_orders": 7, "seeded_runs": 1, "sample_pdfs": len(DEMO_SCENARIOS)}
+    return {"vendors": 6, "purchase_orders": 7, "seeded_runs": 1, "sample_pdfs": len(DEMO_SCENARIOS)}

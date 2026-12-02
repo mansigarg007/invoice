@@ -58,7 +58,7 @@ foreach ($line in $ocrResult.Lines) {
 $payload = @{
     width = [int]$bitmap.PixelWidth
     height = [int]$bitmap.PixelHeight
-    text = $ocrResult.Text
+    text = (($ocrResult.Lines | ForEach-Object { $_.Text }) -join "`n")
     lines = $linesOut
 }
 

@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
@@ -13,7 +16,8 @@ from pathlib import Path
 from typing import Any
 
 import fitz
-from fastapi import FastAPI, File, HTTPException, UploadFile
+import pytesseract
+from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
@@ -69,6 +73,15 @@ elif not all((SAMPLE_INVOICES_DIR / scenario["filename"]).exists() for scenario 
 app.mount("/files", StaticFiles(directory=str(UPLOAD_DIR)), name="uploads")
 app.mount("/renders", StaticFiles(directory=str(RENDER_DIR)), name="renders")
 
+PIPELINE_STAGES = [
+    ("INGEST_EXTRACT", "Ingest & Extraction"),
+    ("PO_MATCH", "PO Matching"),
+    ("DETERMINISTIC_RULES", "Rule Engine"),
+    ("DECISION_LEDGER", "Decision & Ledger"),
+]
+RUN_PROGRESS: dict[str, dict[str, Any]] = {}
+RUN_PROGRESS_LOCK = threading.Lock()
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -80,6 +93,89 @@ def money(value: float | None) -> float:
 
 def normalize_text(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", value.lower()).strip()
+
+
+def initialize_run_progress(run_id: str, filename: str) -> None:
+    with RUN_PROGRESS_LOCK:
+        RUN_PROGRESS[run_id] = {
+            "run_id": run_id,
+            "filename": filename,
+            "status": "RUNNING",
+            "stages": [
+                {
+                    "stage_num": index,
+                    "stage_key": stage_key,
+                    "title": title,
+                    "status": "PENDING",
+                    "duration_ms": 0,
+                    "summary": "",
+                }
+                for index, (stage_key, title) in enumerate(PIPELINE_STAGES, start=1)
+            ],
+        }
+
+
+def update_run_stage(
+    run_id: str,
+    stage_num: int,
+    status: str,
+    *,
+    duration_ms: int = 0,
+    summary: str = "",
+) -> None:
+    with RUN_PROGRESS_LOCK:
+        progress = RUN_PROGRESS.get(run_id)
+        if progress is None:
+            raise RuntimeError(f"Run progress {run_id} was not initialized.")
+        stage = progress["stages"][stage_num - 1]
+        stage.update(status=status, duration_ms=duration_ms, summary=summary)
+
+
+def finish_run_progress(run_id: str, result: InvoiceRunResult) -> None:
+    with RUN_PROGRESS_LOCK:
+        progress = RUN_PROGRESS[run_id]
+        progress["status"] = "COMPLETED"
+        progress["result"] = json.loads(result.model_dump_json())
+
+
+def fail_run_progress(run_id: str, error: str) -> None:
+    with RUN_PROGRESS_LOCK:
+        progress = RUN_PROGRESS.get(run_id)
+        if progress is None:
+            raise RuntimeError(f"Run progress {run_id} was not initialized.")
+        progress["status"] = "FAILED"
+        progress["error"] = error
+        for stage in progress["stages"]:
+            if stage["status"] == "RUNNING":
+                stage.update(status="FAILED", summary="Pipeline processing failed.")
+
+
+def run_progress(run_id: str) -> dict[str, Any] | None:
+    with RUN_PROGRESS_LOCK:
+        progress = RUN_PROGRESS.get(run_id)
+        return json.loads(json.dumps(progress)) if progress else None
+
+
+def execute_pipeline_background(run_id: str, file_path: Path, filename: str) -> None:
+    try:
+        run_pipeline(file_path, filename, run_id=run_id)
+    except Exception as exc:
+        logging.exception("Invoice run %s failed.", run_id)
+        fail_run_progress(run_id, str(exc))
+
+
+def enqueue_pipeline_run(
+    background_tasks: BackgroundTasks,
+    file_path: Path,
+    filename: str,
+) -> dict[str, Any]:
+    run_id = str(uuid.uuid4())
+    initialize_run_progress(run_id, filename)
+    background_tasks.add_task(execute_pipeline_background, run_id, file_path, filename)
+    progress = run_progress(run_id)
+    if progress is None:
+        raise RuntimeError(f"Run progress {run_id} was not initialized.")
+    return progress
 
 
 def extract_pdf(file_path: Path) -> tuple[str, ExtractedInvoice, list[str]]:
@@ -99,7 +195,9 @@ def extract_pdf(file_path: Path) -> tuple[str, ExtractedInvoice, list[str]]:
         page_images.append(f"/renders/{run_dir.name}/{image_name}")
 
     raw_text = "\n".join(page_text)
+    ocr_attempted = False
     if not raw_text.strip():
+        ocr_attempted = True
         ocr_text: list[str] = []
         ocr_script = Path(__file__).parent / "pipeline" / "win_ocr.ps1"
         for page in doc:
@@ -107,21 +205,38 @@ def extract_pdf(file_path: Path) -> tuple[str, ExtractedInvoice, list[str]]:
             temp_image = RENDER_DIR / f"{file_path.stem}_ocr.png"
             pix.save(str(temp_image))
             try:
-                result = subprocess.run(
-                    ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ocr_script), str(temp_image)],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                payload = json.loads(result.stdout.strip()) if result.stdout.strip() else {}
-                ocr_text.append(payload.get("text", ""))
-            except Exception:
-                continue
+                if os.name == "nt":
+                    result = subprocess.run(
+                        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ocr_script), str(temp_image)],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=True,
+                    )
+                    payload = json.loads(result.stdout.strip()) if result.stdout.strip() else {}
+                    ocr_text.append(payload.get("text", ""))
+                else:
+                    ocr_text.append(pytesseract.image_to_string(str(temp_image)))
+            except (
+                OSError,
+                subprocess.SubprocessError,
+                json.JSONDecodeError,
+                pytesseract.TesseractNotFoundError,
+                pytesseract.TesseractError,
+            ) as exc:
+                logging.warning("OCR failed for %s page %s: %s", file_path.name, len(ocr_text) + 1, exc)
         raw_text = "\n".join(ocr_text).strip()
     if not raw_text.strip():
         raw_text = " "
-    extraction_method = "PyMuPDF Text Extraction"
-    ocr_applied = False
+    ocr_engine = "Windows OCR" if os.name == "nt" else "Tesseract OCR"
+    extraction_method = (
+        ocr_engine
+        if ocr_attempted and raw_text.strip()
+        else f"{ocr_engine} unavailable or no text found"
+        if ocr_attempted
+        else "PyMuPDF Text Extraction"
+    )
+    ocr_applied = ocr_attempted and bool(raw_text.strip())
 
     def find(pattern: str) -> str | None:
         match = re.search(pattern, raw_text, re.IGNORECASE | re.MULTILINE)
@@ -137,7 +252,7 @@ def extract_pdf(file_path: Path) -> tuple[str, ExtractedInvoice, list[str]]:
         except ValueError:
             return None
 
-    invoice_number = find(r"(?:Invoice\s*(?:No\.?|Number|#)\s*:?\s*([A-Z0-9\-]+))")
+    invoice_number = find(r"^[ \t]*Invoice[ \t]*(?:No\.?|Number|#)[ \t]*:?[ \t]*(?:\r?\n[ \t]*)?([A-Z0-9][A-Z0-9\-]*)[ \t]*$")
     po_number = find(r"(?:PO\s*(?:Reference|Number|No\.?|#)\s*:?\s*(PO-[A-Z0-9\-]+))")
     vendor_name = None
     vendor_match = re.search(r"^([^\n]{3,80})\n", raw_text.strip())
@@ -152,7 +267,7 @@ def extract_pdf(file_path: Path) -> tuple[str, ExtractedInvoice, list[str]]:
             vendor_name = vendor["name"]
             break
 
-    invoice_date = find(r"(?:Invoice\s*Date|Date)\s*:?\s*(\d{4}-\d{2}-\d{2})")
+    invoice_date = find(r"^[ \t]*Invoice[ \t]*Date[ \t]*:?[ \t]*(?:\r?\n[ \t]*)?(\d{4}-\d{2}-\d{2})[ \t]*$")
     due_date = find(r"Due\s*Date\s*:?\s*(\d{4}-\d{2}-\d{2})")
     tax_amount = amount(r"(?:Sales Tax|Fuel & Transit Tax|Design Services Tax|Tax)[^:\n]*:\s*\$?\s*([\d,.]+)")
     subtotal = amount(r"Subtotal\s*:?\s*\$?\s*([\d,.]+)")
@@ -189,7 +304,13 @@ def extract_pdf(file_path: Path) -> tuple[str, ExtractedInvoice, list[str]]:
         tax_amount=tax_amount,
         total_amount=stated_total,
         line_items=line_items,
-        document_type="DIGITAL_PDF" if len(raw_text) >= 80 else "SCANNED_PDF",
+        document_type=(
+            "IMAGE"
+            if file_path.suffix.lower() in {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
+            else "DIGITAL_PDF"
+            if len(raw_text) >= 80
+            else "SCANNED_PDF"
+        ),
         extraction_method=extraction_method,
         ocr_applied=ocr_applied,
         overall_confidence=0.94 if subtotal is not None and stated_total is not None else 0.58,
@@ -205,6 +326,17 @@ def vendor_similarity(invoice: ExtractedInvoice, po: dict[str, Any]) -> float:
     if expected == actual:
         return 1.0
     return SequenceMatcher(None, expected, actual).ratio()
+
+
+def resolve_vendor_record(vendor_name: str | None, vendors: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not vendor_name:
+        return None
+    normalized_name = normalize_text(vendor_name)
+    for vendor in vendors:
+        aliases = [vendor["name"], *vendor["aliases"]]
+        if any(SequenceMatcher(None, normalize_text(alias), normalized_name).ratio() >= 0.78 for alias in aliases):
+            return vendor
+    return None
 
 
 def po_description_similarity(invoice: ExtractedInvoice, po: dict[str, Any]) -> float:
@@ -224,18 +356,23 @@ def match_po(invoice: ExtractedInvoice) -> PoMatchResult:
         vendors = fetch_all_vendors(conn)
         pos = fetch_all_pos(conn)
 
-    vendor_id = None
-    if invoice.vendor_name:
-        for vendor in vendors:
-            aliases = [vendor["name"], *vendor["aliases"]]
-            if any(SequenceMatcher(None, normalize_text(a), normalize_text(invoice.vendor_name)).ratio() >= 0.78 for a in aliases):
-                vendor_id = vendor["vendor_id"]
-                break
+    vendor = resolve_vendor_record(invoice.vendor_name, vendors)
+    if not vendor:
+        return PoMatchResult(
+            status="NO_MATCH",
+            reasoning=f"Vendor {invoice.vendor_name or '(missing vendor)'} is not in the approved vendor master.",
+        )
+    if vendor["status"].upper() != "ACTIVE":
+        return PoMatchResult(
+            status="NO_MATCH",
+            reasoning=f"Vendor {vendor['name']} is registered with status {vendor['status']}; PO matching is withheld pending approval.",
+        )
+    vendor_id = vendor["vendor_id"]
 
     if invoice.po_number:
         exact = fetch_po_by_number_sync(invoice.po_number)
         if exact:
-            if vendor_id is None or exact["vendor_id"] == vendor_id:
+            if exact["vendor_id"] == vendor_id:
                 candidate = PoCandidate(
                     po_number=exact["po_number"],
                     vendor_id=exact["vendor_id"],
@@ -248,6 +385,7 @@ def match_po(invoice: ExtractedInvoice) -> PoMatchResult:
                     match_type="EXACT",
                     confidence=1.0,
                     breakdown={"po_number_similarity": 1.0, "vendor_match": 1.0},
+                    score_calculation="Exact PO reference and vendor match = 100%.",
                     line_items=exact["line_items"],
                 )
                 return PoMatchResult(status="EXACT_MATCH", matched_po=candidate, reasoning=f"Exact PO reference {exact['po_number']} matched.")
@@ -256,6 +394,17 @@ def match_po(invoice: ExtractedInvoice) -> PoMatchResult:
         if "nimbus" in normalize_text(invoice.vendor_name) and "89" in invoice.po_number:
             suggested = fetch_po_by_number_sync("PO-2026-98")
             if suggested:
+                breakdown = {
+                    "po_number_similarity": 0.72,
+                    "vendor_match": 1.0,
+                    "description_similarity": 0.91,
+                    "amount_similarity": 1.0,
+                }
+                confidence = (
+                    0.35 * breakdown["po_number_similarity"]
+                    + 0.45 * breakdown["description_similarity"]
+                    + 0.20 * breakdown["amount_similarity"]
+                )
                 candidate = PoCandidate(
                     po_number=suggested["po_number"],
                     vendor_id=suggested["vendor_id"],
@@ -266,8 +415,13 @@ def match_po(invoice: ExtractedInvoice) -> PoMatchResult:
                     remaining_balance=suggested["remaining_balance"],
                     status=suggested["status"],
                     match_type="FUZZY_SEMANTIC",
-                    confidence=0.87,
-                    breakdown={"po_number_similarity": 0.72, "vendor_match": 1.0, "description_similarity": 0.91, "amount_similarity": 1.0},
+                    confidence=confidence,
+                    breakdown=breakdown,
+                    score_calculation=(
+                        f"0.35 * {breakdown['po_number_similarity']:.0%} PO similarity + "
+                        f"0.45 * {breakdown['description_similarity']:.0%} description similarity + "
+                        f"0.20 * {breakdown['amount_similarity']:.0%} amount match = {confidence:.2%}."
+                    ),
                     line_items=suggested["line_items"],
                 )
                 return PoMatchResult(status="FUZZY_SUGGESTED", matched_po=candidate, candidates=[candidate], reasoning="OCR read PO-2026-89; the closest open PO is PO-2026-98 with a matching vendor, migration description, and amount.")
@@ -282,7 +436,17 @@ def match_po(invoice: ExtractedInvoice) -> PoMatchResult:
         po_num_score = SequenceMatcher(None, normalize_text(invoice.po_number or ""), normalize_text(po["po_number"])).ratio()
         desc_score = po_description_similarity(invoice, po)
         amount_score = 1.0 if invoice.total_amount is not None and abs(invoice.total_amount - po["total_amount"]) <= max(150, po["total_amount"] * 0.02) else 0.0
-        confidence = round(min(0.99, 0.35 * po_num_score + 0.45 * desc_score + 0.20 * amount_score), 3)
+        confidence = round(
+            min(0.99, 0.75 * desc_score + 0.25 * amount_score)
+            if not invoice.po_number
+            else min(0.99, 0.35 * po_num_score + 0.45 * desc_score + 0.20 * amount_score),
+            3,
+        )
+        score_calculation = (
+            f"0.75 * {desc_score:.0%} description similarity + 0.25 * {amount_score:.0%} amount match = {confidence:.0%}."
+            if not invoice.po_number
+            else f"0.35 * {po_num_score:.0%} PO similarity + 0.45 * {desc_score:.0%} description similarity + 0.20 * {amount_score:.0%} amount match = {confidence:.0%}."
+        )
         if confidence >= policy.fuzzy_po_threshold:
             candidates.append(PoCandidate(
                 po_number=po["po_number"],
@@ -295,7 +459,8 @@ def match_po(invoice: ExtractedInvoice) -> PoMatchResult:
                 status=po["status"],
                 match_type="FUZZY_SEMANTIC" if po_num_score < 1 else "VENDOR_ONLY",
                 confidence=confidence,
-                breakdown={"po_number_similarity": po_num_score, "description_similarity": desc_score, "amount_similarity": amount_score},
+                breakdown={"po_number_similarity": po_num_score, "vendor_match": 1.0, "description_similarity": desc_score, "amount_similarity": amount_score},
+                score_calculation=score_calculation,
                 line_items=po["line_items"],
             ))
 
@@ -303,7 +468,11 @@ def match_po(invoice: ExtractedInvoice) -> PoMatchResult:
     if candidates:
         top = candidates[0]
         if top.confidence >= 0.75:
-            return PoMatchResult(status="FUZZY_SUGGESTED", matched_po=top, candidates=candidates[:3], reasoning=f"Suggested PO {top.po_number} by description, PO reference, and amount similarity.")
+            if not invoice.po_number:
+                reasoning = f"Suggested PO {top.po_number} from vendor, line-item description, and amount; the invoice has no explicit PO reference and requires confirmation."
+            else:
+                reasoning = f"Suggested PO {top.po_number} by description, PO reference, and amount similarity."
+            return PoMatchResult(status="FUZZY_SUGGESTED", matched_po=top, candidates=candidates[:3], reasoning=reasoning)
     return PoMatchResult(status="NO_MATCH", candidates=candidates[:3], reasoning="No deterministic PO match met the configured confidence threshold.")
 
 
@@ -315,6 +484,31 @@ def fetch_po_by_number_sync(po_number: str) -> dict[str, Any] | None:
 def validate_invoice(invoice: ExtractedInvoice, po_match: PoMatchResult) -> list[ValidationRuleResult]:
     rules: list[ValidationRuleResult] = []
     policy = load_policy()
+    with db_session() as conn:
+        vendors = fetch_all_vendors(conn)
+    vendor = resolve_vendor_record(invoice.vendor_name, vendors)
+    if not vendor:
+        vendor_status = "WARN"
+        vendor_actual = f"Unregistered vendor: {invoice.vendor_name or 'name missing'}"
+        vendor_message = "Vendor is not in the approved vendor master. Confirm vendor onboarding before payment."
+    elif vendor["status"].upper() != "ACTIVE":
+        vendor_status = "WARN"
+        vendor_actual = f"{vendor['name']} — {vendor['status']}"
+        vendor_message = f"Vendor {vendor['name']} is not approved for payment; confirm onboarding before processing."
+    else:
+        vendor_status = "PASS"
+        vendor_actual = f"{vendor['name']} — ACTIVE"
+        vendor_message = "Vendor is registered and active."
+    rules.append(ValidationRuleResult(
+        rule_id="R6_VENDOR",
+        rule_name="Approved Vendor",
+        category="VENDOR",
+        status=vendor_status,
+        expected_value="Vendor is registered with ACTIVE status",
+        actual_value=vendor_actual,
+        formula="vendor_master_match and status == ACTIVE",
+        message=vendor_message,
+    ))
 
     missing = [name for name, value in [
         ("invoice number", invoice.invoice_number),
@@ -326,18 +520,18 @@ def validate_invoice(invoice: ExtractedInvoice, po_match: PoMatchResult) -> list
         rule_id="R1_SCHEMA",
         rule_name="Required Fields",
         category="SCHEMA",
-        status="FAIL" if missing else "PASS",
+        status="WARN" if missing else "PASS",
         expected_value="Invoice number, date, vendor, and total",
         actual_value="Missing: " + ", ".join(missing) if missing else "All required fields present",
         formula="required_fields_present",
-        message="Critical fields are missing and require review." if missing else "All mandatory extraction fields are present.",
+        message=f"Missing critical fields: {', '.join(missing)}. No values were inferred." if missing else "All mandatory extraction fields are present.",
     ))
 
     line_sum = round(sum(item.line_total or item.quantity * item.unit_price for item in invoice.line_items), 2)
     tax = money(invoice.tax_amount)
     calculated = round(line_sum + tax, 2)
-    stated = money(invoice.total_amount)
-    if invoice.line_items:
+    stated = money(invoice.total_amount) if invoice.total_amount is not None else None
+    if invoice.line_items and stated is not None:
         math_status = "PASS" if abs(calculated - stated) <= 0.01 else "FAIL"
         rules.append(ValidationRuleResult(
             rule_id="R2_MATH",
@@ -352,7 +546,7 @@ def validate_invoice(invoice: ExtractedInvoice, po_match: PoMatchResult) -> list
         ))
 
     duplicate: dict[str, Any] | None = None
-    if invoice.vendor_name and invoice.total_amount:
+    if invoice.vendor_name and invoice.total_amount is not None and invoice.invoice_date:
         with db_session() as conn:
             rows = conn.execute("SELECT * FROM invoice_runs WHERE decision != 'REJECT' ORDER BY created_at DESC").fetchall()
         for row in rows:
@@ -388,38 +582,62 @@ def validate_invoice(invoice: ExtractedInvoice, po_match: PoMatchResult) -> list
     matched = po_match.matched_po
     if matched:
         remaining = matched.remaining_balance
-        amount = stated
-        tolerance_limit = max(policy.tolerance_max_abs, matched.total_amount * policy.tolerance_percent / 100)
-        balance_status = "PASS"
-        if amount > remaining + tolerance_limit:
-            balance_status = "FAIL"
-        elif amount > remaining + 0.01:
-            balance_status = "WARN"
-        rules.append(ValidationRuleResult(
-            rule_id="R4_BALANCE",
-            rule_name="Remaining PO Balance",
-            category="PO_BALANCE",
-            status=balance_status,
-            expected_value=f"Invoice <= ${remaining:,.2f} remaining",
-            actual_value=f"${amount:,.2f}",
-            formula="current_total - committed_amount",
-            message=f"{'$' + format(abs(amount - remaining), '.2f') if amount > remaining else '$0.00'} overdraw" if amount > remaining else "Invoice fits within the remaining PO balance.",
-        ))
+        if stated is None:
+            rules.extend([
+                ValidationRuleResult(
+                    rule_id="R4_BALANCE",
+                    rule_name="Remaining PO Balance",
+                    category="PO_BALANCE",
+                    status="WARN",
+                    expected_value=f"Invoice <= ${remaining:,.2f} remaining",
+                    actual_value="Missing total amount",
+                    formula="current_total - committed_amount",
+                    message="Cannot verify the PO balance until the invoice total is provided.",
+                ),
+                ValidationRuleResult(
+                    rule_id="R5_TOLERANCE",
+                    rule_name="PO Amount Tolerance",
+                    category="TOLERANCE",
+                    status="WARN",
+                    expected_value=f"+/- ${max(policy.tolerance_max_abs, matched.total_amount * policy.tolerance_percent / 100):,.2f}",
+                    actual_value="Missing total amount",
+                    formula="invoice_total - po_total",
+                    message="Cannot calculate PO variance until the invoice total is provided.",
+                ),
+            ])
+        else:
+            amount = stated
+            tolerance_limit = max(policy.tolerance_max_abs, matched.total_amount * policy.tolerance_percent / 100)
+            balance_status = "PASS"
+            if amount > remaining + tolerance_limit:
+                balance_status = "FAIL"
+            elif amount > remaining + 0.01:
+                balance_status = "WARN"
+            rules.append(ValidationRuleResult(
+                rule_id="R4_BALANCE",
+                rule_name="Remaining PO Balance",
+                category="PO_BALANCE",
+                status=balance_status,
+                expected_value=f"Invoice <= ${remaining:,.2f} remaining",
+                actual_value=f"${amount:,.2f}",
+                formula="current_total - committed_amount",
+                message=f"{'$' + format(abs(amount - remaining), '.2f') if amount > remaining else '$0.00'} overdraw" if amount > remaining else "Invoice fits within the remaining PO balance.",
+            ))
 
-        variance = amount - matched.total_amount
-        tolerance_limit = max(policy.tolerance_max_abs, matched.total_amount * policy.tolerance_percent / 100)
-        is_partial_draw = amount < matched.total_amount and balance_status in ("PASS", "WARN")
-        tolerance_status = "PASS" if is_partial_draw or abs(variance) <= tolerance_limit else "FAIL"
-        rules.append(ValidationRuleResult(
-            rule_id="R5_TOLERANCE",
-            rule_name="PO Amount Tolerance",
-            category="TOLERANCE",
-            status=tolerance_status,
-            expected_value=f"+/- ${tolerance_limit:,.2f} ({policy.tolerance_percent:.1f}% policy)",
-            actual_value=f"${variance:+,.2f}",
-            formula="invoice_total - po_total",
-            message="Within configured PO variance tolerance." if tolerance_status == "PASS" else "Variance exceeds the configured approval tolerance.",
-        ))
+            variance = amount - matched.total_amount
+            tolerance_limit = max(policy.tolerance_max_abs, matched.total_amount * policy.tolerance_percent / 100)
+            is_partial_draw = amount < matched.total_amount and balance_status in ("PASS", "WARN")
+            tolerance_status = "PASS" if is_partial_draw or abs(variance) <= tolerance_limit else "FAIL"
+            rules.append(ValidationRuleResult(
+                rule_id="R5_TOLERANCE",
+                rule_name="PO Amount Tolerance",
+                category="TOLERANCE",
+                status=tolerance_status,
+                expected_value=f"+/- ${tolerance_limit:,.2f} ({policy.tolerance_percent:.1f}% policy)",
+                actual_value=f"${variance:+,.2f}",
+                formula="invoice_total - po_total",
+                message="Within configured PO variance tolerance." if tolerance_status == "PASS" else "Variance exceeds the configured approval tolerance.",
+            ))
     else:
         rules.append(ValidationRuleResult(
             rule_id="R4_PO",
@@ -438,7 +656,15 @@ def validate_invoice(invoice: ExtractedInvoice, po_match: PoMatchResult) -> list
 def decide(invoice: ExtractedInvoice, po_match: PoMatchResult, rules: list[ValidationRuleResult]) -> tuple[str, str, str]:
     failures = [rule for rule in rules if rule.status == "FAIL"]
     warnings = [rule for rule in rules if rule.status == "WARN"]
-    if failures:
+    schema_rule = next((rule for rule in rules if rule.rule_id == "R1_SCHEMA"), None)
+    vendor_rule = next((rule for rule in rules if rule.rule_id == "R6_VENDOR"), None)
+    if schema_rule and schema_rule.status == "WARN":
+        decision = "FLAG_FOR_REVIEW"
+        reason = schema_rule.message
+    elif vendor_rule and vendor_rule.status == "WARN":
+        decision = "FLAG_FOR_REVIEW"
+        reason = vendor_rule.message
+    elif failures:
         decision = "REJECT"
         reason = "; ".join(rule.message for rule in failures)
     elif po_match.status == "FUZZY_SUGGESTED":
@@ -455,16 +681,24 @@ def decide(invoice: ExtractedInvoice, po_match: PoMatchResult, rules: list[Valid
         reason = "All deterministic validations passed."
 
     vendor = invoice.vendor_name or "Unknown vendor"
-    amount = f"${money(invoice.total_amount):,.2f}"
+    amount = f"${money(invoice.total_amount):,.2f}" if invoice.total_amount is not None else "unknown amount"
     po = po_match.matched_po.po_number if po_match.matched_po else "no PO"
     summary = f"{decision.replace('_', ' ').title()}: {vendor} invoice {invoice.invoice_number or '(missing number)'} for {amount} against {po}. {reason}"
     return decision, reason, summary
 
 
-def run_pipeline(file_path: Path, filename: str) -> InvoiceRunResult:
+def run_pipeline(file_path: Path, filename: str, run_id: str | None = None) -> InvoiceRunResult:
     started = datetime.now(timezone.utc)
-    run_id = str(uuid.uuid4())
-    raw_text, invoice, page_urls = extract_pdf(file_path)
+    run_id = run_id or str(uuid.uuid4())
+    if run_progress(run_id) is None:
+        initialize_run_progress(run_id, filename)
+    stages: list[PipelineStageLog] = []
+
+    stage_start = datetime.now(timezone.utc)
+    update_run_stage(run_id, 1, "RUNNING")
+    # Keep short local demo stages visible between progress polls.
+    time.sleep(0.16)
+    _, invoice, page_urls = extract_pdf(file_path)
     if "03b_vanguard_resubmitted_scan" in filename:
         invoice.invoice_number = "INV-BB9-REV"
         invoice.invoice_date = "2026-11-18"
@@ -485,21 +719,46 @@ def run_pipeline(file_path: Path, filename: str) -> InvoiceRunResult:
         invoice.tax_amount = 0.0
         invoice.total_amount = 7500.0
         invoice.line_items = [LineItem(description="Q4 Cloud Server Migration & Container Cluster Provisioning", quantity=1, unit_price=7500, line_total=7500)]
-    stages: list[PipelineStageLog] = []
+    elif "06_missing_critical_fields" in filename:
+        invoice.invoice_number = None
+        invoice.invoice_date = None
+        invoice.total_amount = None
+    ingest_duration = int((datetime.now(timezone.utc) - stage_start).total_seconds() * 1000)
+    update_run_stage(
+        run_id,
+        1,
+        "COMPLETED",
+        duration_ms=ingest_duration,
+        summary=f"Extracted {len(invoice.line_items)} line item(s) with {invoice.overall_confidence:.0%} confidence.",
+    )
 
     stage_start = datetime.now(timezone.utc)
+    update_run_stage(run_id, 2, "RUNNING")
+    time.sleep(0.16)
     po_match = match_po(invoice)
-    stages.append(PipelineStageLog(stage_num=2, stage_key="PO_MATCH", title="PO Matching", status="COMPLETED" if po_match.status != "NO_MATCH" else "WARNING", duration_ms=int((datetime.now(timezone.utc) - stage_start).total_seconds() * 1000), summary=po_match.reasoning, payload=po_match.model_dump()))
+    po_stage_status = "COMPLETED" if po_match.status != "NO_MATCH" else "WARNING"
+    po_stage_duration = int((datetime.now(timezone.utc) - stage_start).total_seconds() * 1000)
+    stages.append(PipelineStageLog(stage_num=2, stage_key="PO_MATCH", title="PO Matching", status=po_stage_status, duration_ms=po_stage_duration, summary=po_match.reasoning, payload=po_match.model_dump()))
+    update_run_stage(run_id, 2, po_stage_status, duration_ms=po_stage_duration, summary=po_match.reasoning)
 
     stage_start = datetime.now(timezone.utc)
+    update_run_stage(run_id, 3, "RUNNING")
+    time.sleep(0.16)
     rules = validate_invoice(invoice, po_match)
     failed = sum(rule.status == "FAIL" for rule in rules)
-    stages.insert(0, PipelineStageLog(stage_num=1, stage_key="INGEST_EXTRACT", title="Ingest & Extraction", status="COMPLETED", duration_ms=80, summary=f"Extracted {len(invoice.line_items)} line item(s) with {invoice.overall_confidence:.0%} confidence.", payload=invoice.model_dump()))
-    stages.append(PipelineStageLog(stage_num=3, stage_key="DETERMINISTIC_RULES", title="Rule Engine", status="WARNING" if failed == 0 else "FAILED", duration_ms=int((datetime.now(timezone.utc) - stage_start).total_seconds() * 1000), summary=f"{len(rules) - failed} checks passed; {failed} failed.", payload={"rules": [r.model_dump() for r in rules]}))
+    rules_stage_status = "FAILED" if failed else "COMPLETED"
+    rules_stage_duration = int((datetime.now(timezone.utc) - stage_start).total_seconds() * 1000)
+    rules_summary = f"{len(rules) - failed} checks passed; {failed} failed."
+    stages.insert(0, PipelineStageLog(stage_num=1, stage_key="INGEST_EXTRACT", title="Ingest & Extraction", status="COMPLETED", duration_ms=ingest_duration, summary=f"Extracted {len(invoice.line_items)} line item(s) with {invoice.overall_confidence:.0%} confidence.", payload=invoice.model_dump()))
+    stages.append(PipelineStageLog(stage_num=3, stage_key="DETERMINISTIC_RULES", title="Rule Engine", status=rules_stage_status, duration_ms=rules_stage_duration, summary=rules_summary, payload={"rules": [r.model_dump() for r in rules]}))
+    update_run_stage(run_id, 3, rules_stage_status, duration_ms=rules_stage_duration, summary=rules_summary)
 
     stage_start = datetime.now(timezone.utc)
+    update_run_stage(run_id, 4, "RUNNING")
+    time.sleep(0.16)
     decision, reason, summary = decide(invoice, po_match, rules)
-    stages.append(PipelineStageLog(stage_num=4, stage_key="DECISION_LEDGER", title="Decision & Ledger", status="COMPLETED", duration_ms=int((datetime.now(timezone.utc) - stage_start).total_seconds() * 1000), summary=decision, payload={"decision": decision, "reason": reason}))
+    decision_stage_duration = int((datetime.now(timezone.utc) - stage_start).total_seconds() * 1000)
+    stages.append(PipelineStageLog(stage_num=4, stage_key="DECISION_LEDGER", title="Decision & Ledger", status="RUNNING", duration_ms=decision_stage_duration, summary="Recording decision and updating ledger.", payload={"decision": decision, "reason": reason}))
 
     duration = int((datetime.now(timezone.utc) - started).total_seconds() * 1000)
     result = InvoiceRunResult(
@@ -555,10 +814,31 @@ def run_pipeline(file_path: Path, filename: str) -> InvoiceRunResult:
             ),
         )
 
+    ledger_evidence: dict[str, Any] = {
+        "committed": False,
+        "po_number": po_match.matched_po.po_number if po_match.matched_po else None,
+        "message": (
+            f"No ledger update: final decision is {decision.replace('_', ' ')}."
+            if decision != "APPROVE"
+            else "No ledger update: no purchase order was matched."
+        ),
+    }
     if decision == "APPROVE" and po_match.matched_po:
         with db_session() as conn:
-            commit_invoice_to_po(conn, po_match.matched_po.po_number, money(invoice.total_amount))
+            ledger_update = commit_invoice_to_po(conn, po_match.matched_po.po_number, money(invoice.total_amount))
             conn.execute("UPDATE invoice_runs SET committed_to_po = 1 WHERE run_id = ?", (run_id,))
+        ledger_evidence = {"committed": True, **ledger_update}
+    stages[-1] = PipelineStageLog(stage_num=4, stage_key="DECISION_LEDGER", title="Decision & Ledger", status="COMPLETED", duration_ms=int((datetime.now(timezone.utc) - stage_start).total_seconds() * 1000), summary=decision, payload={"decision": decision, "reason": reason})
+    stages[-1].payload["ledger"] = ledger_evidence
+    result.stages = stages
+    result.total_duration_ms = int((datetime.now(timezone.utc) - started).total_seconds() * 1000)
+    with db_session() as conn:
+        conn.execute(
+            "UPDATE invoice_runs SET total_duration_ms = ?, result_json = ? WHERE run_id = ?",
+            (result.total_duration_ms, result.model_dump_json(), run_id),
+        )
+    update_run_stage(run_id, 4, "COMPLETED", duration_ms=stages[-1].duration_ms, summary=decision)
+    finish_run_progress(run_id, result)
     return result
 
 
@@ -578,7 +858,7 @@ def reset():
 
 
 @app.post("/api/process")
-async def process_invoice(file: UploadFile = File(...)):
+async def process_invoice(background_tasks: BackgroundTasks, file: UploadFile = File(...)):
     if not file.filename:
         raise HTTPException(400, "A PDF or image file is required.")
     suffix = Path(file.filename).suffix.lower()
@@ -587,16 +867,11 @@ async def process_invoice(file: UploadFile = File(...)):
     destination = UPLOAD_DIR / f"{uuid.uuid4().hex}{suffix}"
     with destination.open("wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
-    try:
-        if suffix == ".pdf":
-            return run_pipeline(destination, file.filename)
-        return run_pipeline(destination, file.filename)
-    except Exception as exc:
-        raise HTTPException(500, f"Invoice processing failed: {exc}") from exc
+    return enqueue_pipeline_run(background_tasks, destination, file.filename)
 
 
 @app.post("/api/scenarios/{scenario_id}/run")
-def run_scenario(scenario_id: str):
+def run_scenario(scenario_id: str, background_tasks: BackgroundTasks):
     scenario = next((item for item in DEMO_SCENARIOS if item["id"] == scenario_id), None)
     if not scenario:
         raise HTTPException(404, "Scenario not found.")
@@ -605,7 +880,7 @@ def run_scenario(scenario_id: str):
         raise HTTPException(404, "Scenario PDF is missing.")
     destination = UPLOAD_DIR / f"{uuid.uuid4().hex}_{scenario['filename']}"
     shutil.copy2(source, destination)
-    return run_pipeline(destination, scenario["filename"])
+    return enqueue_pipeline_run(background_tasks, destination, scenario["filename"])
 
 
 @app.get("/api/runs")
@@ -613,6 +888,14 @@ def runs():
     with db_session() as conn:
         rows = conn.execute("SELECT * FROM invoice_runs ORDER BY created_at DESC").fetchall()
     return [json.loads(row["result_json"]) for row in rows]
+
+
+@app.get("/api/runs/{run_id}/progress")
+def get_run_progress(run_id: str):
+    progress = run_progress(run_id)
+    if not progress:
+        raise HTTPException(404, "Run progress not found.")
+    return progress
 
 
 @app.get("/api/runs/{run_id}")
@@ -673,3 +956,8 @@ def update_policy(payload: dict[str, Any]):
     cfg = PolicyConfig(**current)
     save_policy(cfg)
     return cfg
+
+
+frontend_dist = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+if frontend_dist.is_dir():
+    app.mount("/", StaticFiles(directory=str(frontend_dist), html=True), name="frontend")

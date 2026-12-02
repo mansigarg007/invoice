@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: veriflow-ap
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      - key: VERIFLOW_DATA_DIR
+        value: /var/data
